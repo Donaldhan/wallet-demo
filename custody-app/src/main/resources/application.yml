@@ -1,0 +1,15 @@
+spring:
+  main:
+    web-application-type: none
+    banner-mode: off
+
+custody:
+  # 进程角色：scanner | broadcaster | outbox | demo | api
+  role: demo
+  # 扫描/广播/投递循环的间隔（毫秒）
+  interval-ms: 2000
+
+logging:
+  level:
+    root: INFO
+    com.cex.custody: INFO

@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.cex.custody</groupId>
+        <artifactId>custody-parent</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+
+    <artifactId>custody-platform</artifactId>
+    <name>custody-platform</name>
+    <description>充值入账、提币、归集、签名编排、扫描器、广播器、Outbox</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.cex.custody</groupId>
+            <artifactId>custody-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.cex.custody</groupId>
+            <artifactId>custody-chains</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.cex.custody</groupId>
+            <artifactId>custody-mpc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-context</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-jdbc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.junit.jupiter</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+</project>

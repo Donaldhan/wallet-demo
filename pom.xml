@@ -1,0 +1,86 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  CEX 自托管钱包：多模块工程父 POM
+  模块划分：
+    custody-core     金额/状态机/错误码/链适配 SPI（零第三方依赖）
+    custody-chains   BTC / EVM / SOL 交易构建与解码器（bitcoinj / web3j / BC）
+    custody-mpc      DKG、分片刷新、阈值 ECDSA、FROST 风格 Ed25519、软件 HSM
+    custody-platform 充值/提币/归集/签名编排/扫描器/广播器/Outbox
+    custody-app      Spring Boot 启动、按角色拉起进程、REST API、集成测试
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>3.2.5</version>
+        <relativePath/>
+    </parent>
+
+    <groupId>com.cex.custody</groupId>
+    <artifactId>custody-parent</artifactId>
+    <version>1.0.0-SNAPSHOT</version>
+    <packaging>pom</packaging>
+    <name>cex-custody-parent</name>
+    <description>CEX 自托管钱包：充值 / 提币 / 归集 / 签名 / 对账</description>
+
+    <modules>
+        <module>custody-core</module>
+        <module>custody-chains</module>
+        <module>custody-mpc</module>
+        <module>custody-platform</module>
+        <module>custody-app</module>
+    </modules>
+
+    <properties>
+        <java.version>17</java.version>
+        <maven.compiler.release>17</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <bitcoinj.version>0.16.3</bitcoinj.version>
+        <web3j.version>4.10.3</web3j.version>
+        <bouncycastle.version>1.78.1</bouncycastle.version>
+    </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>com.cex.custody</groupId>
+                <artifactId>custody-core</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.cex.custody</groupId>
+                <artifactId>custody-chains</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.cex.custody</groupId>
+                <artifactId>custody-mpc</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>com.cex.custody</groupId>
+                <artifactId>custody-platform</artifactId>
+                <version>${project.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.bouncycastle</groupId>
+                <artifactId>bcprov-jdk18on</artifactId>
+                <version>${bouncycastle.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.bitcoinj</groupId>
+                <artifactId>bitcoinj-core</artifactId>
+                <version>${bitcoinj.version}</version>
+            </dependency>
+            <dependency>
+                <groupId>org.web3j</groupId>
+                <artifactId>core</artifactId>
+                <version>${web3j.version}</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+</project>
