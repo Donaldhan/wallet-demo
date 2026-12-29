@@ -78,6 +78,15 @@ class BitcoinCoreNodeTest {
     }
 
     @Test
+    void missingTxindexIsNotTreatedAsTransactionMissing() {
+        transport.failNext("getrawtransaction", -5,
+                "No such mempool transaction. Use -txindex or provide a block hash for transaction");
+
+        CustodyException error = assertThrows(CustodyException.class, () -> node.status("dd"));
+        assertEquals("NODE_NOT_INDEXED", error.code());
+    }
+
+    @Test
     void balanceUsesScantxoutsetByDefault() {
         transport.on("scantxoutset",
                 "{\"success\":true,\"total_amount\":0.00123456,\"unspents\":[]}");
@@ -109,63 +118,71 @@ class BitcoinCoreNodeTest {
     }
 
     @Test
-    void scanBlockSplitsEveryOutputIntoOneEvent() {
+    void scanBlockProducesUtxoCreateAndSpendFacts() {
         transport.on("getblockhash", "\"bh-2\"");
-        transport.on("getblock", """
-                {
-                  "hash": "bh-2",
-                  "height": 799999,
-                  "tx": [
-                    {
-                      "txid": "cb",
-                      "vin": [{"coinbase": "03"}],
-                      "vout": [{"n": 0, "value": 6.25,
-                                "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qminer"}}]
-                    },
-                    {
-                      "txid": "aa",
-                      "vin": [{"txid": "ff", "vout": 0,
-                               "prevout": {"scriptPubKey": {"type": "pubkeyhash",
-                                                            "address": "bc1qsender"}}}],
-                      "vout": [
-                        {"n": 0, "value": 0.5,
-                         "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qdeposit"}},
-                        {"n": 1, "value": 0.4999,
-                         "scriptPubKey": {"type": "nulldata"}},
-                        {"n": 2, "value": 0.00000001,
-                         "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qdust"}}
-                      ]
-                    }
-                  ]
-                }
-                """);
+        transport.on("getblock", blockWithPrevout());
 
         List<ChainScanner.RawChainEvent> events = node.scanBlock(799999);
 
-        assertEquals(3, events.size(), "coinbase + 两个有地址的输出 = 3 条事件");
+        // coinbase 被跳过；tx aa 产生 3 个 CREATE（含无地址的 nulldata 输出）+ 1 个 SPEND
+        assertEquals(4, events.size());
+        assertEquals(3, transport.paramsOf("getblock").get(1), "默认请求 verbosity=3");
 
-        ChainScanner.RawChainEvent coinbase = events.get(0);
-        assertEquals("cb", coinbase.txHash());
-        assertNull(coinbase.fromAddress(), "coinbase 没有来源地址");
-        assertEquals("bc1qminer", coinbase.toAddress());
-        assertEquals(new BigInteger("625000000"), coinbase.amount());
+        ChainScanner.RawChainEvent deposit = events.get(0);
+        assertEquals(ChainScanner.EventType.UTXO_CREATE, deposit.eventType());
+        assertEquals("aa", deposit.txHash());
+        assertEquals(0, deposit.eventIndex());
+        assertNull(deposit.fromAddress(), "UTXO 模型下输出没有来源地址");
+        assertEquals("bc1qdeposit", deposit.toAddress());
+        assertEquals(new BigInteger("50000000"), deposit.amount());
+        assertEquals("aa:0", deposit.outpoint());
+        assertEquals(799999L, deposit.blockHeight());
+        assertEquals("bh-2", deposit.blockHash());
+        assertEquals("BTC", deposit.assetCode());
+        assertTrue(deposit.rawPayload().contains("pubkeyhash"));
 
-        ChainScanner.RawChainEvent transfer = events.get(1);
-        assertEquals("aa", transfer.txHash());
-        assertEquals(0, transfer.eventIndex());
-        assertEquals("bc1qsender", transfer.fromAddress());
-        assertEquals("bc1qdeposit", transfer.toAddress());
-        assertEquals(new BigInteger("50000000"), transfer.amount());
-        assertEquals(799999L, transfer.blockHeight());
-        assertEquals("bh-2", transfer.blockHash());
-        assertEquals("BTC", transfer.assetCode());
-        assertNull(transfer.contractAddress());
-        assertTrue(transfer.rawPayload().contains("pubkeyhash"));
+        ChainScanner.RawChainEvent opReturn = events.get(1);
+        assertEquals(1, opReturn.eventIndex());
+        assertNull(opReturn.toAddress(), "无地址输出仍保留为 UTXO 事实");
+        assertEquals("aa:1", opReturn.outpoint());
+        assertTrue(opReturn.rawPayload().contains("nulldata"));
 
         ChainScanner.RawChainEvent dust = events.get(2);
+        assertEquals(2, dust.eventIndex());
         assertEquals("bc1qdust", dust.toAddress());
         assertEquals(new BigInteger("1"), dust.amount());
-        assertEquals(2, dust.eventIndex());
+
+        ChainScanner.RawChainEvent spend = events.get(3);
+        assertEquals(ChainScanner.EventType.UTXO_SPEND, spend.eventType());
+        assertEquals(ChainScanner.SPEND_EVENT_INDEX_OFFSET, spend.eventIndex());
+        assertEquals("bc1qsender", spend.fromAddress(), "消费方来自 prevout 的 scriptPubKey");
+        assertNull(spend.toAddress());
+        assertEquals(new BigInteger("50010000"), spend.amount(), "SPEND 金额取自 prevout");
+        assertEquals("ff:0", spend.outpoint());
+    }
+
+    @Test
+    void fallsBackToVerbosityTwoWhenNodeRejectsPrevout() {
+        transport.failNext("getblock", -8, "Unknown verbosity");
+        transport.on("getblock", blockWithoutPrevout());
+        transport.on("getblockhash", "\"bh-2\"");
+        transport.on("getblockhash", "\"bh-2\"");
+        transport.on("getblock", blockWithoutPrevout());
+
+        List<ChainScanner.RawChainEvent> first = node.scanBlock(799999);
+        assertEquals(2, transport.count("getblock"), "先尝试 3 失败，再以 2 重试");
+        assertEquals(4, first.size());
+
+        ChainScanner.RawChainEvent spend = first.get(3);
+        assertEquals("ff:0", spend.outpoint(), "prevout 缺失时仍保留 outpoint");
+        assertNull(spend.fromAddress());
+        assertEquals(BigInteger.ZERO, spend.amount());
+
+        // 回退标记已缓存：后续扫描直接使用 verbosity=2
+        List<ChainScanner.RawChainEvent> second = node.scanBlock(799999);
+        assertEquals(3, transport.count("getblock"));
+        assertEquals(4, second.size());
+        assertEquals(2, transport.lastParamsOf("getblock").get(1), "回退后固定使用 verbosity=2");
     }
 
     @Test
@@ -181,5 +198,70 @@ class BitcoinCoreNodeTest {
         CustodyException error = assertThrows(CustodyException.class,
                 () -> node.balance(DEPOSIT_ADDRESS, "0xdead"));
         assertEquals("ASSET_UNSUPPORTED", error.code());
+    }
+
+    // ------------------------------------------------------------ fixtures
+
+    /** verbosity=3：vin 带 prevout（金额 + 脚本），可以还原消费方 */
+    private static String blockWithPrevout() {
+        return """
+                {
+                  "hash": "bh-2",
+                  "height": 799999,
+                  "tx": [
+                    {
+                      "txid": "cb",
+                      "vin": [{"coinbase": "03"}],
+                      "vout": [{"n": 0, "value": 6.25,
+                                "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qminer"}}]
+                    },
+                    {
+                      "txid": "aa",
+                      "vin": [{"txid": "ff", "vout": 0,
+                               "prevout": {"value": 0.5001,
+                                           "scriptPubKey": {"type": "pubkeyhash",
+                                                            "address": "bc1qsender"}}}],
+                      "vout": [
+                        {"n": 0, "value": 0.5,
+                         "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qdeposit"}},
+                        {"n": 1, "value": 0.4999,
+                         "scriptPubKey": {"type": "nulldata"}},
+                        {"n": 2, "value": 0.00000001,
+                         "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qdust"}}
+                      ]
+                    }
+                  ]
+                }
+                """;
+    }
+
+    /** verbosity=2：vin 只有 txid/vout，没有 prevout */
+    private static String blockWithoutPrevout() {
+        return """
+                {
+                  "hash": "bh-2",
+                  "height": 799999,
+                  "tx": [
+                    {
+                      "txid": "cb",
+                      "vin": [{"coinbase": "03"}],
+                      "vout": [{"n": 0, "value": 6.25,
+                                "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qminer"}}]
+                    },
+                    {
+                      "txid": "aa",
+                      "vin": [{"txid": "ff", "vout": 0}],
+                      "vout": [
+                        {"n": 0, "value": 0.5,
+                         "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qdeposit"}},
+                        {"n": 1, "value": 0.4999,
+                         "scriptPubKey": {"type": "nulldata"}},
+                        {"n": 2, "value": 0.00000001,
+                         "scriptPubKey": {"type": "pubkeyhash", "address": "bc1qdust"}}
+                      ]
+                    }
+                  ]
+                }
+                """;
     }
 }

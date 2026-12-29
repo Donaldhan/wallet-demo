@@ -69,7 +69,7 @@ bash verify/run_all.sh --no-reset       # 不删库，仅重建表与数据
 见第九章「代码实现」与 `verify/run_code_checks.sh`：
 
 ```bash
-bash verify/run_code_checks.sh      # 构建 + 61 个用例 + demo 全链路，无需数据库
+bash verify/run_code_checks.sh      # 构建 + 67 个用例 + demo 全链路，无需数据库
 ```
 
 ---
@@ -174,6 +174,7 @@ bash verify/run_code_checks.sh      # 构建 + 61 个用例 + demo 全链路，�
 ```
 
 - 扫描游标与入账状态分离：`chain_scan_checkpoint` 只管扫到哪，`deposit_order` 只管入账到哪。链重组时未入账可回退 `ORPHANED`，已入账只能生成 `recon_break`。
+- 扫描器每轮先比对游标区块哈希：不一致即回退 `reorgDepth` 个区块重扫（实现见第十五章）。
 - 确认门控用条件更新实现：`WHERE deposit_status='CONFIRMING' AND confirmations >= required_confirmations`。
 
 ### 6.2 归集（Consolidation）
@@ -323,7 +324,7 @@ custody-app         Spring Boot 启动器 + 按角色拉起进程 + 节点配置
 export JAVA_HOME=/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home
 
 mvn -q -DskipTests install                      # 构建全部模块
-mvn test                                        # 61 个用例：链编解码 / 节点实现 / MPC / 全链路
+mvn test                                        # 67 个用例：链编解码 / 节点实现 / MPC / 全链路
 mvn -pl custody-app spring-boot:run             # 默认角色 demo，跑通充值->归集->提币
 
 # 任一角色单独起进程
@@ -351,7 +352,7 @@ Outbox 事件 2 条，已投递 2 条
 
 | 进程 | 入口 | 一轮做什么 | 幂等/安全保证 |
 | --- | --- | --- | --- |
-| 区块扫描器 | `ScannerWorker.runOnce` | 从 `chain_scan_checkpoint` 之后逐块扫描，写 `deposit_event`，推进确认数，达标入账 | 游标只前进；事件唯一键 `(chain, txHash, eventIndex, asset)`；入账前检查 `(bizType,bizId)` 是否已记账 |
+| 区块扫描器 | `ScannerWorker.runOnce` | 从 `chain_scan_checkpoint` 之后逐块扫描，写 `deposit_event`；BTC 同步写穿 `wallet_utxo`；推进确认数，达标入账 | 游标正常只前进，重组时按 `reorgDepth` 显式回退；事件唯一键 `(chain, txHash, eventIndex, asset)`；已入账事件回滚时保留，避免重扫重复入账 |
 | 广播器 | `BroadcasterWorker.runOnce` | `PENDING -> BROADCAST` 真正提交节点；`BROADCAST -> CONFIRMED` 轮询确认数 | 每次广播都写 `broadcast_attempt`；节点暂不认识交易时**不判失败**，只累计 NOT_FOUND 次数 |
 | Outbox 投递 | `OutboxPublisherWorker.runOnce` | `claimBatch` 取一批未投递事件，交给 handler，成功后标记已投递 | 取事件即占用（对应 `SELECT ... FOR UPDATE SKIP LOCKED`）；失败只增加重试计数，不丢事件 |
 
@@ -412,7 +413,7 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 
 ## 十三、验证矩阵
 
-### 13.1 Java 用例（`mvn test`，61 个；其中 3 个真实节点用例默认跳过）
+### 13.1 Java 用例（`mvn test`，67 个；其中 3 个真实节点用例默认跳过）
 
 | 模块 | 用例 | 断言重点 |
 | --- | --- | --- |
@@ -423,7 +424,7 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 | chains | `solNativeVersionedV0RoundTrip` | v0 消息序列化稳定，Ed25519 验签通过 |
 | chains | `solSplTransferUsesAssociatedTokenAccount` | 收款方为派生 ATA，金额正确 |
 | chains | `solMessageSerializationIsStable` | 同一请求字节完全一致，首字节为 `0x80` |
-| chains | `BitcoinCoreNodeTest`（10） | 广播 hex、确认数/区块高度、mempool=0 确认、`-5`=不存在、scantxoutset/listunspent 余额、8 位精度断言、区块多输出切分 |
+| chains | `BitcoinCoreNodeTest`（12） | 广播 hex、确认数/区块高度、mempool=0 确认、`-5` 区分不存在与缺 txindex、`verbosity=3` 与回退 2、UTXO CREATE/SPEND 事实、coinbase 跳过、scantxoutset/listunspent 余额、8 位精度断言 |
 | chains | `EvmJsonRpcNodeTest`（7） | receipt 未出块=0 确认、`status=0x0`=reverted、原生/ERC20 余额、区块内原生转账与 Transfer 日志、日志过滤只带已配置合约 |
 | chains | `SolanaJsonRpcNodeTest`（9） | base64 广播、finalized 确认数按 slot 归一化、`err`=reverted、lamports/SPL 余额、system transfer 与 owner 维度 SPL 增量、跳过 slot |
 | chains | `HttpJsonRpcTransportTest`（5） | Basic/Bearer 认证、5xx 重试、JSON-RPC error 不重试、4xx 转 `RPC_HTTP_ERROR` |
@@ -446,6 +447,10 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 | platform | `outboxPublishesDepositEventAfterCredit` | 入账事件被投递且不会重复投递 |
 | platform | `depositIsIngestedFromRealNodeBlock`（`RemoteNodeScanTest`） | ETH 换成真实 JSON-RPC 假节点后，扫描器仍能把区块事件写入充值域 |
 | platform | `localMiningIsRejectedForRemoteChain` | 真实节点模式下 `mine` 抛 `NODE_NOT_MOCK`，不会静默降级 |
+| platform | `reorgOrphansUncreditedDepositAndRewindsCursor` | 哈希变化后回退重扫，未入账订单 `ORPHANED`，分叉后 UTXO 作废 |
+| platform | `creditedDepositMovesToReconciliationWithoutTouchingLedger` | 已入账订单转 `NEEDS_RECONCILIATION`，账本余额不变 |
+| platform | `scanWritesThroughUtxoAndMarksSpend` | CREATE 写穿台账，SPEND 标记 `SPENT`，LOCKED 不被覆盖 |
+| platform | `confirmationsGateUsesCurrentHeight` | UTXO 确认数按当前高度实时计算 |
 
 ### 13.2 SQL 用例（`bash verify/run_all.sh`，12 个）
 
@@ -461,7 +466,10 @@ Gas Funding、签名授权绑定、三层对账，详见第七章矩阵，本地
 - 未实现风控评分模型、Kafka Topic 拓扑、多区域部署编排、监控告警。
 - 仓储默认内存实现（`InMemory`），MySQL 适配层未编写；表结构已在 `sql/` 中就绪，替换实现即可。
 - 交易所对账单、用户资产快照、链上余额抓取（`wallet_balance_snapshot`）仍以 SQL 用例表达，未做成常驻任务。
-- 扫描器未实现链重组回退逻辑（数据库层由 V05 用例保证语义），生产需要在游标处比对 `last_block_hash` 并回退。
+- 重组回滚采用「固定深度整体回退重扫」：只保存最新区块哈希，无法精确定位分叉点，深于 `reorgDepth`（默认 6）的重组发现不了。
+- 重组只把订单置 `ORPHANED` / `NEEDS_RECONCILIATION` 并保留已入账事件，不做账本自动冲正；分叉前创建、分叉后被花费的 UTXO 也不在自动回滚范围内。
+- BTC 扫描依赖 `getblock verbosity=3`（Core 25+）还原消费方地址；回退到 `verbosity=2` 时 SPEND 事件只有 outpoint，金额记 0、来源留空。
+- 未做 mempool 实时监听，未确认充值只在区块扫描后可见；也未建立 `txid → blockHash` 本地索引，缺 `txindex` 的节点会用 `NODE_NOT_INDEXED` 明确报错而不是静默当成「交易不存在」。
 - 真实节点接入是**单节点**实现，没有多节点轮询、故障切换与节点健康探测。
 - 链上执行失败（EVM `status=0x0`、Solana `err!=null`）只会把 `chain_tx` 置为 `FAILED` 并告警，
   提币/归集的退款与重发仍需人工对账，未做自动补偿。
@@ -477,10 +485,13 @@ Gas Funding、签名授权绑定、三层对账，详见第七章矩阵，本地
 
 | 链 | 实现类 | 广播 | 确认数/状态 | 余额 | 扫描 |
 | --- | --- | --- | --- | --- | --- |
-| BTC | `BitcoinCoreNode` | `sendrawtransaction` | `getrawtransaction(verbose)` + `getblockheader` | `scantxoutset`（默认）/ `listunspent` | `getblockhash` + `getblock(verbosity=2)` |
+| BTC | `BitcoinCoreNode` | `sendrawtransaction` | `getrawtransaction(verbose)` + `getblockheader` | `scantxoutset`（默认）/ `listunspent` | `getblockhash` + `getblock(verbosity=3，回退 2)` |
 | EVM | `EvmJsonRpcNode` | `eth_sendRawTransaction` | `eth_getTransactionReceipt` + `eth_blockNumber` | `eth_getBalance` / `eth_call(balanceOf)` | `eth_getBlockByNumber(full)` + `eth_getLogs(Transfer)` |
 | SOL | `SolanaJsonRpcNode` | `sendTransaction(base64)` | `getSignatureStatuses` + `getSlot` | `getBalance` / `getTokenAccountsByOwner` | `getBlock(jsonParsed)` |
 
+- BTC 扫描结果是 **UTXO 事实**而不是「转账」：每个 vout 一条 `UTXO_CREATE`（outpoint=`txid:vout`），
+  每个 vin 一条 `UTXO_SPEND`（outpoint=前序输出）；coinbase 交易整笔跳过。
+  地址不可解析的输出（多签、OP_RETURN）仍保留金额与脚本类型，不做丢弃。
 - BTC / SOL 走自实现的 `HttpJsonRpcTransport`（`java.net.http` + Jackson）；EVM 走 web3j typed API。
 - 金额换算全部使用 `BigDecimal`，BTC 用 `movePointRight(8).toBigIntegerExact()` 做精度断言，超过 8 位小数直接失败。
 - EVM 的 ERC20 日志只按 `custody.node.tokens` 中配置的合约过滤；未配置的 Token 不入账，避免把未知资产记到错误科目。
@@ -488,7 +499,19 @@ Gas Funding、签名授权绑定、三层对账，详见第七章矩阵，本地
   `skipped:<slot>` 且不产生事件，游标可正常前进。
 - SOL 的 SPL 转账用 `pre/postTokenBalances` 的余额增量还原 owner 维度（指令里的地址是 token account，不是用户地址）。
 
-### 15.2 配置
+### 15.2 重组检测与 UTXO 台账
+
+- 每轮扫描前，用 `chain_scan_checkpoint.last_block_hash` 与节点在**同一高度**的区块哈希比对；不一致即判定重组。
+- 只保存了最新区块哈希，无法精确定位分叉点，因此回退 `reorgDepth` 个区块整体重扫（默认 6，`PlatformConfig` 可调）。
+- 未入账订单（`DETECTED` / `CONFIRMING` / `CONFIRMED`）置 `ORPHANED`，其事件删除后可被重扫重新入库；
+  已入账订单转 `NEEDS_RECONCILIATION`，并**保留其事件**——重扫时 `(chain, tx_hash, event_index, asset)`
+  唯一键会拦住重复入库，账本不会被自动冲正。
+- BTC 的 `UTXO_CREATE` / `UTXO_SPEND` 同步写穿 `wallet_utxo`：仅平台钱包地址入库，SPEND 标记 `SPENT`；
+  UTXO 处于 `LOCKED`（正在签名）时被链上花费，只告警不改状态，留给人工核对。
+- UTXO 确认数不再使用入库快照，而是按「当前高度 − 产生高度 + 1」实时计算。
+- 重组回滚会作废产生高度在分叉点之后的 UTXO；`scantxoutset` 保留为余额核对工具，不再是选币来源。
+
+### 15.3 配置
 
 ```yaml
 custody:
@@ -523,7 +546,7 @@ custody:
 | `endpoints.<CHAIN>.api-key` | 托管节点 API Key；`api-key-header: Authorization` 时自动加 `Bearer ` 前缀 |
 | `custody.node.tokens` | 合约 / mint 到资产编码的映射，必须与 `chain_asset` 配置一致 |
 
-### 15.3 启动
+### 15.4 启动
 
 ```bash
 # 扫描器进程（真实节点）
@@ -533,7 +556,7 @@ mvn -pl custody-app spring-boot:run \
 # 广播器 / Outbox 同理，改 --custody.role 即可
 ```
 
-### 15.4 失败语义（与 mock 一致）
+### 15.5 失败语义（与 mock 一致）
 
 | 场景 | 节点表现 | 平台行为 |
 | --- | --- | --- |
@@ -541,18 +564,22 @@ mvn -pl custody-app spring-boot:run \
 | 节点明确拒绝（手续费过低、余额不足、nonce 冲突） | JSON-RPC `error` | 抛 `JsonRpcException`，**不重试**；广播器记录 `broadcast_attempt` |
 | BTC 未确认 / EVM receipt 未生成 / SOL `processed` | 无区块 | 返回 0 确认（`found=true`），继续轮询 |
 | 节点不认识该交易 | BTC `-5`；SOL `value=[null]` | 返回 `found=false`、确认数 -1，不判失败 |
+| BTC `-5` 且提示 `-txindex` / `provide a block hash` | 节点未建交易索引 | 抛 `NODE_NOT_INDEXED`，广播器保持 `BROADCAST` 并告警，不再当成「交易不存在」 |
 | EVM `status=0x0` / SOL `err!=null` | 已上链但执行失败 | `TxStatus.reverted=true`，广播器把 `chain_tx` 置 `FAILED` 并告警 |
 | SOL slot 被跳过 | `getBlock` 返回 `-32007` | 视为空块，游标前进，不产生事件 |
+| BTC 重组（游标区块哈希变化） | 同高度哈希不同 | 回退 `reorgDepth` 重扫；未入账 `ORPHANED`，已入账 `NEEDS_RECONCILIATION` |
 
-### 15.5 凭证与运维要求
+### 15.6 凭证与运维要求
 
 - 节点只持有**只读 + 广播**凭证，平台任何代码都不会向节点写入私钥、助记词或 Core 钱包密钥。
 - Bitcoin Core 需开启 `txindex=1`（`getrawtransaction` 查任意交易）、配置 `rpcauth`，生产建议只读账号 +
   独立的广播账号，并用防火墙限制来源 IP。
+- `getblock verbosity=3` 需要 Core 25+；低版本会自动回退 `verbosity=2`，此时 SPEND 事件只有 outpoint
+  （金额记 0、来源留空），UTXO 台账仍按 outpoint 正确消费。
 - EVM 节点需支持 `eth_getLogs` 的区块区间过滤；托管节点若限制区块范围，需把扫描窗口控制在允许区间内。
 - 真实节点模式下不要使用 `demo` 角色（它依赖本地出块），`mine` / `submitDeposit` 会抛 `NODE_NOT_MOCK`。
 
-### 15.6 真实节点连通性验证
+### 15.7 真实节点连通性验证
 
 ```bash
 BTC_RPC_URL=http://127.0.0.1:8332 BTC_RPC_USER=rpcuser BTC_RPC_PASSWORD=rpcpass \

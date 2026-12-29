@@ -11,17 +11,39 @@ public final class ChainResource {
 
     /** UTXO 状态：AVAILABLE / LOCKED / SPENT */
     public record Utxo(String txid, int vout, String address, String assetCode, BigInteger amount,
-                       int confirmations, String status, String lockedBy) {
+                       int confirmations, String status, String lockedBy, long blockHeight) {
+
+        /** 兼容旧调用：未记录产生高度时按 0 处理，确认数回落到快照值 */
+        public Utxo(String txid, int vout, String address, String assetCode, BigInteger amount,
+                    int confirmations, String status, String lockedBy) {
+            this(txid, vout, address, assetCode, amount, confirmations, status, lockedBy, 0L);
+        }
 
         public Utxo locked(String bizId) {
             if (!"AVAILABLE".equals(status)) {
                 throw new IllegalStateException("UTXO 不可锁定: " + txid + ":" + vout + " status=" + status);
             }
-            return new Utxo(txid, vout, address, assetCode, amount, confirmations, "LOCKED", bizId);
+            return new Utxo(txid, vout, address, assetCode, amount, confirmations, "LOCKED", bizId,
+                    blockHeight);
         }
 
         public Utxo spent() {
-            return new Utxo(txid, vout, address, assetCode, amount, confirmations, "SPENT", lockedBy);
+            return new Utxo(txid, vout, address, assetCode, amount, confirmations, "SPENT", lockedBy,
+                    blockHeight);
+        }
+
+        /** 发生重组时，产生高度在分叉点之后的 UTXO 直接作废 */
+        public Utxo invalidated() {
+            return new Utxo(txid, vout, address, assetCode, amount, confirmations, "INVALIDATED",
+                    lockedBy, blockHeight);
+        }
+
+        /** 以当前链高度实时计算确认数，避免入库快照过期 */
+        public int confirmationsAt(long chainHeight) {
+            if (blockHeight <= 0) {
+                return confirmations;
+            }
+            return (int) Math.max(0, chainHeight - blockHeight + 1);
         }
     }
 

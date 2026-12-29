@@ -71,6 +71,15 @@ final class FakeTransport implements JsonRpcTransport {
         throw new AssertionError("未调用过: " + method);
     }
 
+    List<Object> lastParamsOf(String method) {
+        for (int i = calls.size() - 1; i >= 0; i--) {
+            if (calls.get(i).equals(method)) {
+                return params.get(i);
+            }
+        }
+        throw new AssertionError("未调用过: " + method);
+    }
+
     List<String> calls() {
         return List.copyOf(calls);
     }
