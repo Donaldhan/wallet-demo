@@ -11,25 +11,29 @@ import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Solana JSON-RPC 节点实现。
  *
  * 方法映射：
  *   广播        sendTransaction(base64)
- *   确认数      getSignatureStatuses + getBlockHeight（finalized）
- *   余额        getBalance（原生）/ getTokenAccountsByOwner（SPL）
- *   扫描        getBlock(jsonParsed)
+ *   状态        getSignatureStatuses（直接映射 processed / confirmed / finalized，不用 slot 差值伪造确认数）
+ *   余额        getBalance / getTokenAccountsByOwner（Token Program + Token-2022，commitment=finalized）
+ *   扫描        getBlock(jsonParsed, maxSupportedTransactionVersion=0)
  *
- * 高度口径：本实现统一使用 slot 作为「区块高度」。
- * 原因是 getBlock 只接受 slot，而 getBlockHeight 与 slot 并不同步；
- * 若扫描游标用 blockHeight、取块用 slot，会导致游标与事件高度错位。
+ * 高度口径：统一使用 slot。getBlock 只接受 slot，用 blockHeight 做游标会与取块参数错位。
+ * 被跳过的 slot 由 blockHash 返回 "skipped:<slot>"、scanBlock 返回空列表表达，游标可正常前进；
+ * 「区块数据暂不可用」（-32004 等）不当作跳过，抛 SOL_BLOCK_UNAVAILABLE 让扫描器重试。
  *
- * 已跳过 slot（Solana 正常现象）由 blockHash 返回 "skipped:<slot>"、
- * scanBlock 返回空列表来表达，扫描游标可以正常前进。
+ * 扫描事实分两层：
+ *   - 指令层（{@link SolTransactionParser}）：交易执行了哪些 SOL / SPL 转账
+ *   - 余额层（{@link SolTokenBalanceParser}）：账户实际发生了什么变化
+ * 充值入账只依赖「交易成功 + 收款方资产确实增加」，不依赖按金额相等猜测付款方。
  */
 public final class SolanaJsonRpcNode implements ChainNode {
 
@@ -37,7 +41,10 @@ public final class SolanaJsonRpcNode implements ChainNode {
     /** getBlock 遇到被跳过 / 已裁剪的 slot */
     private static final int SLOT_SKIPPED = -32007;
     private static final int SLOT_MISSING = -32009;
-    private static final int SLOT_NOT_AVAILABLE = -32004;
+
+    private static final Map<String, Object> FINALIZED = Map.of("commitment", "finalized");
+    private static final Map<String, Object> JSON_PARSED_FINALIZED =
+            Map.of("encoding", "jsonParsed", "commitment", "finalized");
 
     private final JsonRpcTransport transport;
     private final TokenAssets assets;
@@ -83,24 +90,31 @@ public final class SolanaJsonRpcNode implements ChainNode {
         }
         JsonNode status = value.get(0);
         long slot = status.path("slot").asLong(0);
-        JsonNode confirmations = status.path("confirmations");
-        int confirmed;
-        if (confirmations.isNumber()) {
-            confirmed = confirmations.asInt();
-        } else if ("finalized".equals(status.path("confirmationStatus").asText())) {
-            // finalized 交易的 confirmations 为 null，用「当前高度 - 落块 slot + 1」归一化
-            confirmed = (int) Math.max(1, latestHeight() - slot + 1);
-        } else {
-            confirmed = 0;
-        }
+        // confirmations 在 finalized 后为 null，未 finalize 时可能为 0；
+        // 这里保留节点原值，最终性由 finality 表达，不再用 slot 差值伪造确认数
+        int confirmations = status.path("confirmations").isNumber()
+                ? status.path("confirmations").asInt() : 0;
         boolean reverted = !status.path("err").isNull() && !status.path("err").isMissingNode();
-        return new ChainRpc.TxStatus(txHash, true, confirmed, null, slot, reverted);
+        return new ChainRpc.TxStatus(txHash, true, confirmations, null, slot, reverted,
+                finalityOf(status, reverted));
+    }
+
+    private static ChainRpc.Finality finalityOf(JsonNode status, boolean reverted) {
+        if (reverted) {
+            return ChainRpc.Finality.FAILED;
+        }
+        String confirmationStatus = status.path("confirmationStatus").asText("");
+        return switch (confirmationStatus) {
+            case "processed" -> ChainRpc.Finality.PROCESSED;
+            case "confirmed" -> ChainRpc.Finality.CONFIRMED;
+            case "finalized" -> ChainRpc.Finality.FINALIZED;
+            default -> ChainRpc.Finality.UNKNOWN;
+        };
     }
 
     @Override
     public long latestHeight() {
-        JsonNode result = transport.call("getSlot", List.of(Map.of("commitment", "finalized")));
-        return result.asLong();
+        return transport.call("getSlot", List.of(FINALIZED)).asLong();
     }
 
     @Override
@@ -115,20 +129,36 @@ public final class SolanaJsonRpcNode implements ChainNode {
 
     // ------------------------------------------------------------ 余额
 
+    /**
+     * 余额统一按 finalized 口径返回（可入账余额），与区块扫描口径一致。
+     * 待确认展示应使用交易状态接口，而不是本方法。
+     */
     @Override
     public BigInteger balance(String address, String contractAddress) {
         if (contractAddress == null || contractAddress.isBlank()) {
-            JsonNode result = transport.call("getBalance",
-                    List.of(address, Map.of("commitment", "confirmed")));
+            JsonNode result = transport.call("getBalance", List.of(address, FINALIZED));
             return result.path("value").bigIntegerValue();
         }
-        JsonNode result = transport.call("getTokenAccountsByOwner", List.of(address,
-                Map.of("mint", contractAddress),
-                Map.of("encoding", "jsonParsed", "commitment", "confirmed")));
+        BigInteger total = BigInteger.ZERO;
+        // mint 过滤只覆盖 Token Program；Token-2022 必须按 programId 查询后在本地按 mint 过滤
+        total = total.add(sumMintAccounts(transport.call("getTokenAccountsByOwner",
+                List.of(address, Map.of("mint", contractAddress), JSON_PARSED_FINALIZED)),
+                contractAddress));
+        total = total.add(sumMintAccounts(transport.call("getTokenAccountsByOwner",
+                List.of(address, Map.of("programId", SolTransactionParser.TOKEN_2022_PROGRAM),
+                        JSON_PARSED_FINALIZED)),
+                contractAddress));
+        return total;
+    }
+
+    private static BigInteger sumMintAccounts(JsonNode result, String mint) {
         BigInteger total = BigInteger.ZERO;
         for (JsonNode account : result.path("value")) {
-            JsonNode amount = account.path("account").path("data").path("parsed")
-                    .path("info").path("tokenAmount").path("amount");
+            JsonNode info = account.path("account").path("data").path("parsed").path("info");
+            if (!mint.equals(info.path("mint").asText())) {
+                continue;
+            }
+            JsonNode amount = info.path("tokenAmount").path("amount");
             if (amount.isTextual() || amount.isNumber()) {
                 total = total.add(new BigInteger(amount.asText()));
             }
@@ -148,105 +178,118 @@ public final class SolanaJsonRpcNode implements ChainNode {
         List<ChainScanner.RawChainEvent> events = new ArrayList<>();
 
         for (JsonNode entry : block.path("transactions")) {
-            JsonNode transaction = entry.path("transaction");
-            JsonNode signatures = transaction.path("signatures");
-            if (!signatures.isArray() || signatures.isEmpty()) {
+            if (failed(entry)) {
+                // 失败交易不改变账户状态，不产生任何转账事实
                 continue;
             }
-            String txHash = signatures.get(0).asText();
+            String txHash = entry.path("transaction").path("signatures").path(0).asText(null);
+            if (txHash == null) {
+                continue;
+            }
+            List<SolTokenBalanceParser.TokenDelta> deltas = SolTokenBalanceParser.parse(entry);
+            Map<String, SolTokenBalanceParser.TokenDelta> byTokenAccount = byTokenAccount(deltas);
+            Set<String> explained = new HashSet<>();
             int index = 0;
 
-            // 原生 SOL：system transfer 指令即可还原来源/去向
-            for (JsonNode instruction : transaction.path("message").path("instructions")) {
-                if (!"system".equals(instruction.path("program").asText())
-                        || !"transfer".equals(instruction.path("parsed").path("type").asText())) {
+            for (SolTransactionParser.Transfer transfer : SolTransactionParser.parse(entry)) {
+                if (transfer.nativeSol()) {
+                    events.add(new ChainScanner.RawChainEvent(CHAIN_CODE, txHash, index++,
+                            transfer.source(), transfer.destination(), CHAIN_CODE, null,
+                            transfer.amount(), height, blockHash,
+                            payload("system.transfer", transfer.path(), transfer.instructionIndex(), null),
+                            ChainScanner.EventType.TRANSFER, null));
                     continue;
                 }
-                JsonNode info = instruction.path("parsed").path("info");
-                JsonNode lamports = info.path("lamports");
-                String destination = info.path("destination").asText(null);
-                if (destination == null || !lamports.isNumber()
-                        || lamports.bigIntegerValue().signum() <= 0) {
+                // SPL：接收方必须能从余额变化定位到 owner，否则交给余额兜底
+                SolTokenBalanceParser.TokenDelta received = byTokenAccount.get(transfer.destination());
+                String to = received == null ? null : received.owner();
+                if (to == null) {
                     continue;
                 }
-                events.add(new ChainScanner.RawChainEvent(CHAIN_CODE, txHash, index++,
-                        info.path("source").asText(null), destination, CHAIN_CODE, null,
-                        lamports.bigIntegerValue(), height, blockHash,
-                        "{\"type\":\"system.transfer\"}"));
+                SolTokenBalanceParser.TokenDelta spent = byTokenAccount.get(transfer.source());
+                String from = spent != null ? spent.owner() : transfer.authority();
+                String mint = transfer.mint() != null ? transfer.mint() : received.mint();
+                if (mint == null) {
+                    continue;
+                }
+                // fee-on-transfer 等场景以实际到账为准
+                BigInteger amount = received.delta().signum() > 0 ? received.delta() : transfer.amount();
+                events.add(new ChainScanner.RawChainEvent(CHAIN_CODE, txHash, index++, from, to,
+                        assets.assetOf(mint, CHAIN_CODE), mint, amount, height, blockHash,
+                        payload("spl-token." + transfer.type(), transfer.path(),
+                                transfer.instructionIndex(), mint),
+                        ChainScanner.EventType.TRANSFER, null));
+                explained.add(transfer.destination());
             }
 
-            // SPL Token：指令里的地址是 token account，必须用 pre/postTokenBalances 还原 owner 维度
-            List<TokenDelta> deltas = tokenDeltas(entry.path("meta"));
-            for (TokenDelta delta : deltas) {
-                if (delta.change().signum() <= 0) {
+            // 未被指令解释的正向余额变化（Mint / DEX / 其他程序）：只记录「谁收到了」，不虚构付款方
+            for (SolTokenBalanceParser.TokenDelta delta : deltas) {
+                if (delta.delta().signum() <= 0) {
                     continue;
                 }
-                events.add(new ChainScanner.RawChainEvent(CHAIN_CODE, txHash, index++,
-                        senderOf(delta, deltas), delta.owner(),
-                        assets.assetOf(delta.mint(), CHAIN_CODE), delta.mint(), delta.change(),
-                        height, blockHash, "{\"type\":\"spl-token.transfer\"}"));
+                if (delta.tokenAccount() != null && explained.contains(delta.tokenAccount())) {
+                    continue;
+                }
+                events.add(new ChainScanner.RawChainEvent(CHAIN_CODE, txHash, index++, null,
+                        delta.owner(), assets.assetOf(delta.mint(), CHAIN_CODE), delta.mint(),
+                        delta.delta(), height, blockHash,
+                        payload("spl-token.balance-delta", null, -1, delta.mint(), delta),
+                        ChainScanner.EventType.TRANSFER, null));
             }
         }
         return events;
     }
 
-    private record TokenDelta(String owner, String mint, BigInteger change) {
+    private static boolean failed(JsonNode entry) {
+        JsonNode meta = entry.path("meta");
+        return meta.isObject() && !meta.path("err").isNull() && !meta.path("err").isMissingNode();
     }
 
-    private static List<TokenDelta> tokenDeltas(JsonNode meta) {
-        if (meta == null || meta.isMissingNode() || meta.isNull()) {
-            return List.of();
-        }
-        Map<String, BigInteger> before = new HashMap<>();
-        for (JsonNode balance : meta.path("preTokenBalances")) {
-            before.put(key(balance), amount(balance));
-        }
-        List<TokenDelta> deltas = new ArrayList<>();
-        for (JsonNode balance : meta.path("postTokenBalances")) {
-            String owner = balance.path("owner").asText(null);
-            String mint = balance.path("mint").asText(null);
-            if (owner == null || mint == null) {
-                continue;
-            }
-            BigInteger change = amount(balance).subtract(before.getOrDefault(key(balance), BigInteger.ZERO));
-            if (change.signum() == 0) {
-                continue;
-            }
-            deltas.add(new TokenDelta(owner, mint, change));
-        }
-        return deltas;
-    }
-
-    /** 同一 mint 下找金额相等、方向相反的账户作为付款方；找不到时来源留空 */
-    private static String senderOf(TokenDelta incoming, List<TokenDelta> all) {
-        for (TokenDelta candidate : all) {
-            if (candidate.mint().equals(incoming.mint())
-                    && candidate.change().signum() < 0
-                    && candidate.change().negate().equals(incoming.change())) {
-                return candidate.owner();
+    private static Map<String, SolTokenBalanceParser.TokenDelta> byTokenAccount(
+            List<SolTokenBalanceParser.TokenDelta> deltas) {
+        Map<String, SolTokenBalanceParser.TokenDelta> map = new HashMap<>();
+        for (SolTokenBalanceParser.TokenDelta delta : deltas) {
+            if (delta.tokenAccount() != null) {
+                map.put(delta.tokenAccount(), delta);
             }
         }
-        return null;
+        return map;
     }
 
-    private static String key(JsonNode balance) {
-        return balance.path("accountIndex").asText() + "|" + balance.path("mint").asText();
+    private static String payload(String type, String path, int instructionIndex, String mint) {
+        StringBuilder json = new StringBuilder("{\"type\":\"").append(type).append('"');
+        if (path != null) {
+            json.append(",\"path\":\"").append(path).append('"');
+        }
+        if (instructionIndex >= 0) {
+            json.append(",\"instructionIndex\":").append(instructionIndex);
+        }
+        if (mint != null) {
+            json.append(",\"mint\":\"").append(mint).append('"');
+        }
+        return json.append('}').toString();
     }
 
-    private static BigInteger amount(JsonNode balance) {
-        JsonNode value = balance.path("uiTokenAmount").path("amount");
-        return value.asText().isBlank() ? BigInteger.ZERO : new BigInteger(value.asText());
+    private static String payload(String type, String path, int instructionIndex, String mint,
+                                  SolTokenBalanceParser.TokenDelta delta) {
+        String base = payload(type, path, instructionIndex, mint);
+        return base.substring(0, base.length() - 1)
+                + ",\"accountIndex\":" + delta.accountIndex()
+                + ",\"before\":\"" + delta.before() + "\""
+                + ",\"after\":\"" + delta.after() + "\"}";
     }
 
     // ------------------------------------------------------------ helpers
 
-    /** @return null 表示该 slot 被跳过或已不在账本中 */
+    /** @return null 表示该 slot 被跳过；数据暂不可用时抛异常由扫描器重试 */
     private JsonNode getBlock(long height) {
         Map<String, Object> config = new LinkedHashMap<>();
         config.put("encoding", "jsonParsed");
         config.put("transactionDetails", "full");
         config.put("rewards", false);
         config.put("commitment", "finalized");
+        // 不声明支持版本时，包含 V0 交易（含 ALT）的区块会被节点整体拒绝
+        config.put("maxSupportedTransactionVersion", 0);
         try {
             JsonNode result = transport.call("getBlock", List.of(height, config));
             return result == null || result.isNull() || result.isMissingNode() ? null : result;
@@ -254,13 +297,15 @@ public final class SolanaJsonRpcNode implements ChainNode {
             if (isSkippedSlot(e)) {
                 return null;
             }
-            throw e;
+            throw new CustodyException("SOL_BLOCK_UNAVAILABLE",
+                    "Solana 区块数据暂不可用 slot=" + height + ": " + e.getMessage());
         }
     }
 
+    /** 只有明确表示 slot 被跳过时才算空块；-32004（区块不可用）不在此列 */
     private static boolean isSkippedSlot(JsonRpcException e) {
         int code = e.code();
-        if (code == SLOT_SKIPPED || code == SLOT_MISSING || code == SLOT_NOT_AVAILABLE) {
+        if (code == SLOT_SKIPPED || code == SLOT_MISSING) {
             return true;
         }
         String message = e.getMessage();

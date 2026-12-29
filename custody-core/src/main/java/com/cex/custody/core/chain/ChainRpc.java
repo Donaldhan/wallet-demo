@@ -9,20 +9,44 @@ import java.math.BigInteger;
 public interface ChainRpc {
 
     /**
+     * 交易最终性。
+     *
+     * UNKNOWN 表示该链不提供协议级最终性语义（BTC / EVM / 模拟节点），
+     * 业务层回退到确认数门控；Solana 直接用 processed / confirmed / finalized 表达。
+     */
+    enum Finality {
+        UNKNOWN,
+        PROCESSED,
+        CONFIRMED,
+        FINALIZED,
+        FAILED
+    }
+
+    /**
      * 交易状态。
      *
-     * @param reverted 交易已上链但执行失败（EVM status=0x0、Solana err!=null）。
-     *                 与「未找到」「未确认」是三种不同语义，业务层必须区分处理。
+     * @param reverted 交易已上链但执行失败（EVM status=0x0、Solana err!=null）
+     * @param finality 协议级最终性；UNKNOWN 时以 confirmations 为准
      */
     record TxStatus(String txHash, boolean found, int confirmations, String blockHash, long blockHeight,
-                    boolean reverted) {
+                    boolean reverted, Finality finality) {
 
-        public TxStatus(String txHash, boolean found, int confirmations, String blockHash, long blockHeight) {
-            this(txHash, found, confirmations, blockHash, blockHeight, false);
+        public TxStatus {
+            finality = finality == null ? Finality.UNKNOWN : finality;
+        }
+
+        public TxStatus(String txHash, boolean found, int confirmations, String blockHash,
+                        long blockHeight, boolean reverted) {
+            this(txHash, found, confirmations, blockHash, blockHeight, reverted, Finality.UNKNOWN);
+        }
+
+        public TxStatus(String txHash, boolean found, int confirmations, String blockHash,
+                        long blockHeight) {
+            this(txHash, found, confirmations, blockHash, blockHeight, false, Finality.UNKNOWN);
         }
 
         public static TxStatus notFound(String txHash) {
-            return new TxStatus(txHash, false, 0, null, 0, false);
+            return new TxStatus(txHash, false, 0, null, 0, false, Finality.UNKNOWN);
         }
     }
 

@@ -69,7 +69,7 @@ bash verify/run_all.sh --no-reset       # 不删库，仅重建表与数据
 见第九章「代码实现」与 `verify/run_code_checks.sh`：
 
 ```bash
-bash verify/run_code_checks.sh      # 构建 + 67 个用例 + demo 全链路，无需数据库
+bash verify/run_code_checks.sh      # 构建 + 76 个用例 + demo 全链路，无需数据库
 ```
 
 ---
@@ -324,7 +324,7 @@ custody-app         Spring Boot 启动器 + 按角色拉起进程 + 节点配置
 export JAVA_HOME=/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home
 
 mvn -q -DskipTests install                      # 构建全部模块
-mvn test                                        # 67 个用例：链编解码 / 节点实现 / MPC / 全链路
+mvn test                                        # 76 个用例：链编解码 / 节点实现 / MPC / 全链路
 mvn -pl custody-app spring-boot:run             # 默认角色 demo，跑通充值->归集->提币
 
 # 任一角色单独起进程
@@ -413,7 +413,7 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 
 ## 十三、验证矩阵
 
-### 13.1 Java 用例（`mvn test`，67 个；其中 3 个真实节点用例默认跳过）
+### 13.1 Java 用例（`mvn test`，76 个；其中 3 个真实节点用例默认跳过）
 
 | 模块 | 用例 | 断言重点 |
 | --- | --- | --- |
@@ -426,7 +426,7 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 | chains | `solMessageSerializationIsStable` | 同一请求字节完全一致，首字节为 `0x80` |
 | chains | `BitcoinCoreNodeTest`（12） | 广播 hex、确认数/区块高度、mempool=0 确认、`-5` 区分不存在与缺 txindex、`verbosity=3` 与回退 2、UTXO CREATE/SPEND 事实、coinbase 跳过、scantxoutset/listunspent 余额、8 位精度断言 |
 | chains | `EvmJsonRpcNodeTest`（7） | receipt 未出块=0 确认、`status=0x0`=reverted、原生/ERC20 余额、区块内原生转账与 Transfer 日志、日志过滤只带已配置合约 |
-| chains | `SolanaJsonRpcNodeTest`（9） | base64 广播、finalized 确认数按 slot 归一化、`err`=reverted、lamports/SPL 余额、system transfer 与 owner 维度 SPL 增量、跳过 slot |
+| chains | `SolanaJsonRpcNodeTest`（15） | base64 广播、`maxSupportedTransactionVersion=0`、finalized/confirmed(0)/processed/err 最终性映射、Token Program+Token-2022 余额、CPI innerInstruction 的 SOL/SPL 转账、账户关闭、失败交易、无指令余额变化不伪造付款方、跳过 slot 与 `-32004` 重试 |
 | chains | `HttpJsonRpcTransportTest`（5） | Basic/Bearer 认证、5xx 重试、JSON-RPC error 不重试、4xx 转 `RPC_HTTP_ERROR` |
 | chains | `RemoteNodeIntegrationTest`（3，默认跳过） | 设置 `BTC_RPC_URL` / `ETH_RPC_URL` / `SOL_RPC_URL` 后校验真实节点可达（只读高度） |
 | mpc | `dkgSecp256k1SharesAreVerifiable` | 分片通过承诺校验，拉格朗日重构的私钥与公钥对应 |
@@ -451,6 +451,9 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 | platform | `creditedDepositMovesToReconciliationWithoutTouchingLedger` | 已入账订单转 `NEEDS_RECONCILIATION`，账本余额不变 |
 | platform | `scanWritesThroughUtxoAndMarksSpend` | CREATE 写穿台账，SPEND 标记 `SPENT`，LOCKED 不被覆盖 |
 | platform | `confirmationsGateUsesCurrentHeight` | UTXO 确认数按当前高度实时计算 |
+| platform | `finalizedSettlesEvenWhenConfirmationsAreZero` | Solana finalized 即完成，不再依赖确认数 |
+| platform | `confirmedButNotFinalizedKeepsWaiting` | confirmed 但未 finalized 时继续等待，不提前放行 |
+| platform | `failedFinalityMarksChainTxFailedWithoutSettling` | `Finality=FAILED` 置 `chain_tx=FAILED` 且不回调业务完成 |
 
 ### 13.2 SQL 用例（`bash verify/run_all.sh`，12 个）
 
@@ -470,6 +473,9 @@ Gas Funding、签名授权绑定、三层对账，详见第七章矩阵，本地
 - 重组只把订单置 `ORPHANED` / `NEEDS_RECONCILIATION` 并保留已入账事件，不做账本自动冲正；分叉前创建、分叉后被花费的 UTXO 也不在自动回滚范围内。
 - BTC 扫描依赖 `getblock verbosity=3`（Core 25+）还原消费方地址；回退到 `verbosity=2` 时 SPEND 事件只有 outpoint，金额记 0、来源留空。
 - 未做 mempool 实时监听，未确认充值只在区块扫描后可见；也未建立 `txid → blockHash` 本地索引，缺 `txindex` 的节点会用 `NODE_NOT_INDEXED` 明确报错而不是静默当成「交易不存在」。
+- Solana 只识别 System / Token / Token-2022 的 transfer 类指令；DEX、Mint/Burn、质押等只保留「账户余额变化」事实，不解释业务语义。
+- Solana 未建立 `sol_transaction` / `sol_instruction` / `sol_token_account_delta` / `sol_slot_scan` 明细表，事件仍统一写 `deposit_event`。
+- Solana 未使用 `getBlocks` 批量枚举 slot，扫描按 slot 逐个调用；未做扫描与落库异步解耦、节点故障切换与历史补扫。
 - 真实节点接入是**单节点**实现，没有多节点轮询、故障切换与节点健康探测。
 - 链上执行失败（EVM `status=0x0`、Solana `err!=null`）只会把 `chain_tx` 置为 `FAILED` 并告警，
   提币/归集的退款与重发仍需人工对账，未做自动补偿。
@@ -487,7 +493,7 @@ Gas Funding、签名授权绑定、三层对账，详见第七章矩阵，本地
 | --- | --- | --- | --- | --- | --- |
 | BTC | `BitcoinCoreNode` | `sendrawtransaction` | `getrawtransaction(verbose)` + `getblockheader` | `scantxoutset`（默认）/ `listunspent` | `getblockhash` + `getblock(verbosity=3，回退 2)` |
 | EVM | `EvmJsonRpcNode` | `eth_sendRawTransaction` | `eth_getTransactionReceipt` + `eth_blockNumber` | `eth_getBalance` / `eth_call(balanceOf)` | `eth_getBlockByNumber(full)` + `eth_getLogs(Transfer)` |
-| SOL | `SolanaJsonRpcNode` | `sendTransaction(base64)` | `getSignatureStatuses` + `getSlot` | `getBalance` / `getTokenAccountsByOwner` | `getBlock(jsonParsed)` |
+| SOL | `SolanaJsonRpcNode` | `sendTransaction(base64)` | `getSignatureStatuses`（映射 processed/confirmed/finalized） | `getBalance` / `getTokenAccountsByOwner`（含 Token-2022） | `getBlock(jsonParsed, maxSupportedTransactionVersion=0)` |
 
 - BTC 扫描结果是 **UTXO 事实**而不是「转账」：每个 vout 一条 `UTXO_CREATE`（outpoint=`txid:vout`），
   每个 vin 一条 `UTXO_SPEND`（outpoint=前序输出）；coinbase 交易整笔跳过。
@@ -496,8 +502,15 @@ Gas Funding、签名授权绑定、三层对账，详见第七章矩阵，本地
 - 金额换算全部使用 `BigDecimal`，BTC 用 `movePointRight(8).toBigIntegerExact()` 做精度断言，超过 8 位小数直接失败。
 - EVM 的 ERC20 日志只按 `custody.node.tokens` 中配置的合约过滤；未配置的 Token 不入账，避免把未知资产记到错误科目。
 - SOL 的扫描游标使用 **slot**（`getSlot` finalized），因为 `getBlock` 只接受 slot；被跳过的 slot 记为
-  `skipped:<slot>` 且不产生事件，游标可正常前进。
-- SOL 的 SPL 转账用 `pre/postTokenBalances` 的余额增量还原 owner 维度（指令里的地址是 token account，不是用户地址）。
+  `skipped:<slot>` 且不产生事件，游标可正常前进；`-32004`（区块暂不可用）不算跳过，抛
+  `SOL_BLOCK_UNAVAILABLE` 让扫描器重试。
+- SOL 交易解析拆成两层：`SolTransactionParser` 解析顶层 + `innerInstructions` 里的 System / Token /
+  Token-2022 转账（回答「执行了什么」），`SolTokenBalanceParser` 对 pre/post 余额取并集（回答「账户变了多少」）。
+  事件按「指令优先、余额兜底」组装：找不到对应指令的正向余额变化只记收款方，**不按金额相等猜测付款方**。
+- SOL 失败交易（`meta.err != null`）整笔跳过，不产生任何转账事实；账户关闭只产生负向变化，不伪造收款。
+- SOL 的最终性直接映射 `processed / confirmed / finalized`（`TxStatus.finality`），confirmations 保留节点原值，
+  不再用 slot 差值模拟；余额接口统一使用 `finalized` 口径（可入账余额）。
+- 未配置的 mint 仍保留事件（`assetCode` 回落为 mint 地址），是否入账由 `chain_asset` 配置决定，不丢链上事实。
 
 ### 15.2 重组检测与 UTXO 台账
 
@@ -567,6 +580,9 @@ mvn -pl custody-app spring-boot:run \
 | BTC `-5` 且提示 `-txindex` / `provide a block hash` | 节点未建交易索引 | 抛 `NODE_NOT_INDEXED`，广播器保持 `BROADCAST` 并告警，不再当成「交易不存在」 |
 | EVM `status=0x0` / SOL `err!=null` | 已上链但执行失败 | `TxStatus.reverted=true`，广播器把 `chain_tx` 置 `FAILED` 并告警 |
 | SOL slot 被跳过 | `getBlock` 返回 `-32007` | 视为空块，游标前进，不产生事件 |
+| SOL 区块暂不可用 | `getBlock` 返回 `-32004` | 抛 `SOL_BLOCK_UNAVAILABLE`，游标不前进，下一轮重试 |
+| SOL `finalized` | `confirmationStatus=finalized` | `Finality=FINALIZED`，广播器直接判定完成，不再看确认数 |
+| SOL `processed` / `confirmed` | `confirmations` 可能为 0 | 映射 `PROCESSED` / `CONFIRMED`，继续等待，不提前放行 |
 | BTC 重组（游标区块哈希变化） | 同高度哈希不同 | 回退 `reorgDepth` 重扫；未入账 `ORPHANED`，已入账 `NEEDS_RECONCILIATION` |
 
 ### 15.6 凭证与运维要求

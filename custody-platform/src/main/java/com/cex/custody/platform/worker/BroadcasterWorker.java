@@ -90,10 +90,10 @@ public final class BroadcasterWorker {
             log.accept("[broadcaster] " + chain.code() + " 查询状态失败（保持待确认）: " + e.getMessage());
             return 0;
         }
-        if (status.reverted()) {
+        if (status.reverted() || status.finality() == ChainRpc.Finality.FAILED) {
             // 已上链但执行失败：不能当作「未确认」无限轮询，也不能自动重发（可能双花）
             chainTransactions.save(transaction.withStatus(ChainTx.FAILED, status.confirmations()));
-            log.accept("[broadcaster] " + chain.code() + " 交易上链执行失败(REVERTED) "
+            log.accept("[broadcaster] " + chain.code() + " 交易上链执行失败(REVERTED/FAILED) "
                     + transaction.txHash() + "，需人工对账");
             return 0;
         }
@@ -107,14 +107,19 @@ public final class BroadcasterWorker {
             return 0;
         }
         int required = config.confirmations(chain);
-        if (status.confirmations() >= required) {
+        // 有协议级最终性的链（Solana）以 FINALIZED 为准，其余链（BTC/EVM/Mock）回退到确认数门控
+        boolean settled = status.finality() != ChainRpc.Finality.UNKNOWN
+                ? status.finality() == ChainRpc.Finality.FINALIZED
+                : status.confirmations() >= required;
+        if (settled) {
             chainTransactions.save(transaction.withStatus(ChainTx.CONFIRMED, status.confirmations()));
             BizSettler settler = settlers.get(transaction.bizType());
             if (settler != null) {
                 settler.settled(transaction.bizId(), transaction.txHash());
             }
             log.accept("[broadcaster] " + chain.code() + " 交易已确认 "
-                    + transaction.txHash() + " confirmations=" + status.confirmations());
+                    + transaction.txHash() + " confirmations=" + status.confirmations()
+                    + " finality=" + status.finality());
             return 1;
         }
         chainTransactions.save(transaction.checked(node.latestHeight(), status.confirmations()));
