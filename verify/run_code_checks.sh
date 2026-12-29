@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # =============================================================================
-# 代码侧一键验证：构建 -> 25 个用例 -> demo 全链路，不依赖数据库
+# 代码侧一键验证：构建 -> 61 个用例 -> demo 全链路，不依赖数据库
 #
 # 用法：
 #   bash verify/run_code_checks.sh
 #   JAVA_HOME=/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home bash verify/run_code_checks.sh
 #
 # 依赖：JDK 17、Maven 3.8+（首次执行需要联网下载依赖）
+#
+# 可选：设置 BTC_RPC_URL / ETH_RPC_URL / SOL_RPC_URL 后，会额外执行真实节点连通性用例
 # =============================================================================
 set -uo pipefail
 
@@ -88,6 +90,18 @@ check "充值入账 CREDITED" "充值.*CREDITED"
 check "归集完成 SUCCESS"  "归集订单.*SUCCESS"
 check "提币完成 COMPLETED" "提币订单.*COMPLETED"
 check "Outbox 全部投递"   "已投递 2 条"
+
+if [[ -n "${BTC_RPC_URL:-}${ETH_RPC_URL:-}${SOL_RPC_URL:-}" ]]; then
+    echo "[附加] 真实节点连通性（已按环境变量启用，仅查询高度）"
+    if (cd "${ROOT_DIR}" && ${MVN} -q -pl custody-chains test \
+            -Dtest=RemoteNodeIntegrationTest > "${TEST_LOG}" 2>&1); then
+        echo "  - RemoteNodeIntegrationTest           OK"
+    else
+        echo "  - RemoteNodeIntegrationTest           FAIL" >&2
+        grep -E "Tests run:|ERROR\]" "${TEST_LOG}" | head -10 | sed 's/^/      /' >&2
+        FAIL=1
+    fi
+fi
 
 echo "--------------------------------------------------------------"
 if [[ "${FAIL}" -gt 0 ]]; then

@@ -3,7 +3,7 @@ package com.cex.custody.platform.node;
 import com.cex.custody.chains.ChainRegistry;
 import com.cex.custody.core.Chain;
 import com.cex.custody.core.CustodyException;
-import com.cex.custody.core.chain.ChainRpc;
+import com.cex.custody.core.chain.ChainNode;
 import com.cex.custody.core.chain.ChainScanner;
 import com.cex.custody.core.chain.ChainAdapter;
 import com.cex.custody.core.chain.DecodedTx;

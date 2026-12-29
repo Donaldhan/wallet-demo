@@ -9,6 +9,30 @@ custody:
   # 扫描/广播/投递循环的间隔（毫秒）
   interval-ms: 2000
 
+  # 链节点接入：mock=本地模拟节点（无外部依赖）；remote=真实节点
+  # remote 时必须为 BTC / ETH / SOL 都配置 endpoints.<CHAIN>.url，否则启动失败
+  node:
+    mode: mock
+    timeout-ms: 5000
+    retries: 2
+    # BTC 余额来源：scantxoutset（默认，无需 Core 钱包）| listunspent（需导入 watch-only 地址）
+    btc-balance-source: scantxoutset
+    endpoints:
+      BTC:
+        url: http://127.0.0.1:8332
+        user: rpcuser
+        password: rpcpassword
+      ETH:
+        url: http://127.0.0.1:8545
+      SOL:
+        url: http://127.0.0.1:8899
+    # 合约地址 / SPL mint -> 资产编码（与 chain_asset 配置一致），未配置的回落为合约地址
+    tokens:
+      "0xdAC17F958D2ee523a2206206994597C13D831ec7": USDT
+      "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48": USDC
+      "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": USDT
+      "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": USDC
+
 logging:
   level:
     root: INFO

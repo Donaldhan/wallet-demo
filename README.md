@@ -69,7 +69,7 @@ bash verify/run_all.sh --no-reset       # 不删库，仅重建表与数据
 见第九章「代码实现」与 `verify/run_code_checks.sh`：
 
 ```bash
-bash verify/run_code_checks.sh      # 构建 + 25 个用例 + demo 全链路，无需数据库
+bash verify/run_code_checks.sh      # 构建 + 61 个用例 + demo 全链路，无需数据库
 ```
 
 ---
@@ -294,11 +294,13 @@ CREATED → RISK_CHECKING → FROZEN → APPROVING → APPROVED → PROCESSING �
 custody-core        金额/状态机/错误码/链适配 SPI（无第三方依赖）
   Chain  SignatureScheme  Hashing  Amounts  Ids  StateMachines
   chain/ AddressCodec FeeEstimator TransferRequest UtxoRef UnsignedTx
-         DecodedTx TxBuilder TxDecoder ChainRpc ChainScanner ChainAdapter
-custody-chains      BTC / EVM / SOL 交易构建与解码
+         DecodedTx TxBuilder TxDecoder ChainRpc ChainScanner ChainNode ChainAdapter
+custody-chains      BTC / EVM / SOL 交易构建与解码 + 真实节点实现
   btc/ BtcTx Bip143 Psbt BtcAddressCodec BtcTxBuilder BtcTxDecoder BtcFeeEstimator BtcAdapter
   evm/ Rlp EvmTxBuilder EvmTxDecoder EvmAddressCodec EvmFeeEstimator EvmAdapter
   sol/ SolMessage SolTx SolPrograms SolTxBuilder SolTxDecoder SolAddressCodec SolAdapter
+  rpc/ JsonRpcTransport HttpJsonRpcTransport JsonRpcException NodeConfig TokenAssets
+       BitcoinCoreNode EvmJsonRpcNode SolanaJsonRpcNode ChainNodeFactory
   Bytes Base58 Digests Secp256k1 Ed25519Ops ChainRegistry
 custody-mpc         密钥仪式与阈值签名
   FeldmanVss DkgCoordinator ShareRefresh Paillier Mta ThresholdEcdsa FrostEd25519
@@ -308,10 +310,10 @@ custody-platform    业务编排与进程
   repository/ 6 个接口 + InMemory 实现（幂等键、UTXO CAS、Nonce 单调分配、Outbox SKIP LOCKED 语义）
   service/ LedgerService DepositService WithdrawalService ConsolidationService
            PolicyEngine SigningService TransferVerifier KeyService
-  node/ MockChainNode（ChainRpc + ChainScanner）
+  node/ MockChainNode（本地出块，模拟节点）
   worker/ ScannerWorker BroadcasterWorker OutboxPublisherWorker
   CustodyEngine（装配体，唯一对外入口）
-custody-app         Spring Boot 启动器 + 按角色拉起进程 + 演示链路
+custody-app         Spring Boot 启动器 + 按角色拉起进程 + 节点配置绑定 + 演示链路
 ```
 
 ### 9.1 运行
@@ -321,7 +323,7 @@ custody-app         Spring Boot 启动器 + 按角色拉起进程 + 演示链路
 export JAVA_HOME=/Library/Java/JavaVirtualMachines/jdk-17.jdk/Contents/Home
 
 mvn -q -DskipTests install                      # 构建全部模块
-mvn test                                        # 25 个用例：链编解码 / MPC / 全链路
+mvn test                                        # 61 个用例：链编解码 / 节点实现 / MPC / 全链路
 mvn -pl custody-app spring-boot:run             # 默认角色 demo，跑通充值->归集->提币
 
 # 任一角色单独起进程
@@ -410,7 +412,7 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 
 ## 十三、验证矩阵
 
-### 13.1 Java 用例（`mvn test`，25 个）
+### 13.1 Java 用例（`mvn test`，61 个；其中 3 个真实节点用例默认跳过）
 
 | 模块 | 用例 | 断言重点 |
 | --- | --- | --- |
@@ -421,6 +423,11 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 | chains | `solNativeVersionedV0RoundTrip` | v0 消息序列化稳定，Ed25519 验签通过 |
 | chains | `solSplTransferUsesAssociatedTokenAccount` | 收款方为派生 ATA，金额正确 |
 | chains | `solMessageSerializationIsStable` | 同一请求字节完全一致，首字节为 `0x80` |
+| chains | `BitcoinCoreNodeTest`（10） | 广播 hex、确认数/区块高度、mempool=0 确认、`-5`=不存在、scantxoutset/listunspent 余额、8 位精度断言、区块多输出切分 |
+| chains | `EvmJsonRpcNodeTest`（7） | receipt 未出块=0 确认、`status=0x0`=reverted、原生/ERC20 余额、区块内原生转账与 Transfer 日志、日志过滤只带已配置合约 |
+| chains | `SolanaJsonRpcNodeTest`（9） | base64 广播、finalized 确认数按 slot 归一化、`err`=reverted、lamports/SPL 余额、system transfer 与 owner 维度 SPL 增量、跳过 slot |
+| chains | `HttpJsonRpcTransportTest`（5） | Basic/Bearer 认证、5xx 重试、JSON-RPC error 不重试、4xx 转 `RPC_HTTP_ERROR` |
+| chains | `RemoteNodeIntegrationTest`（3，默认跳过） | 设置 `BTC_RPC_URL` / `ETH_RPC_URL` / `SOL_RPC_URL` 后校验真实节点可达（只读高度） |
 | mpc | `dkgSecp256k1SharesAreVerifiable` | 分片通过承诺校验，拉格朗日重构的私钥与公钥对应 |
 | mpc | `thresholdEcdsaSignatureVerifiesWithStandardVerifier` | 阈值签名通过标准 secp256k1 验签且为 low-S |
 | mpc | `thresholdEcdsaWorksWithAnyQualifiedSubset` | `{1,2}` 与 `{2,3}` 都能产出合法签名 |
@@ -437,6 +444,8 @@ publishOutboxOnce` 手动驱动，生产环境由 `RoleRunner` 按角色循环�
 | platform | `withdrawalBeyondBalanceIsRejectedByLedger` | 余额不足由账本层拦截 |
 | platform | `consolidationMovesPlatformAssetWithoutTouchingUserEquity` | 归集不改用户权益，在途科目归零 |
 | platform | `outboxPublishesDepositEventAfterCredit` | 入账事件被投递且不会重复投递 |
+| platform | `depositIsIngestedFromRealNodeBlock`（`RemoteNodeScanTest`） | ETH 换成真实 JSON-RPC 假节点后，扫描器仍能把区块事件写入充值域 |
+| platform | `localMiningIsRejectedForRemoteChain` | 真实节点模式下 `mine` 抛 `NODE_NOT_MOCK`，不会静默降级 |
 
 ### 13.2 SQL 用例（`bash verify/run_all.sh`，12 个）
 
@@ -453,3 +462,103 @@ Gas Funding、签名授权绑定、三层对账，详见第七章矩阵，本地
 - 仓储默认内存实现（`InMemory`），MySQL 适配层未编写；表结构已在 `sql/` 中就绪，替换实现即可。
 - 交易所对账单、用户资产快照、链上余额抓取（`wallet_balance_snapshot`）仍以 SQL 用例表达，未做成常驻任务。
 - 扫描器未实现链重组回退逻辑（数据库层由 V05 用例保证语义），生产需要在游标处比对 `last_block_hash` 并回退。
+- 真实节点接入是**单节点**实现，没有多节点轮询、故障切换与节点健康探测。
+- 链上执行失败（EVM `status=0x0`、Solana `err!=null`）只会把 `chain_tx` 置为 `FAILED` 并告警，
+  提币/归集的退款与重发仍需人工对账，未做自动补偿。
+
+---
+
+## 十五、真实节点接入
+
+`ChainRpc` / `ChainScanner` 的默认实现是 `MockChainNode`（本地出块，零外部依赖）。把
+`custody.node.mode` 改为 `remote` 即切换为真实节点，业务代码与三个后台进程完全不变。
+
+### 15.1 实现位置与方法映射
+
+| 链 | 实现类 | 广播 | 确认数/状态 | 余额 | 扫描 |
+| --- | --- | --- | --- | --- | --- |
+| BTC | `BitcoinCoreNode` | `sendrawtransaction` | `getrawtransaction(verbose)` + `getblockheader` | `scantxoutset`（默认）/ `listunspent` | `getblockhash` + `getblock(verbosity=2)` |
+| EVM | `EvmJsonRpcNode` | `eth_sendRawTransaction` | `eth_getTransactionReceipt` + `eth_blockNumber` | `eth_getBalance` / `eth_call(balanceOf)` | `eth_getBlockByNumber(full)` + `eth_getLogs(Transfer)` |
+| SOL | `SolanaJsonRpcNode` | `sendTransaction(base64)` | `getSignatureStatuses` + `getSlot` | `getBalance` / `getTokenAccountsByOwner` | `getBlock(jsonParsed)` |
+
+- BTC / SOL 走自实现的 `HttpJsonRpcTransport`（`java.net.http` + Jackson）；EVM 走 web3j typed API。
+- 金额换算全部使用 `BigDecimal`，BTC 用 `movePointRight(8).toBigIntegerExact()` 做精度断言，超过 8 位小数直接失败。
+- EVM 的 ERC20 日志只按 `custody.node.tokens` 中配置的合约过滤；未配置的 Token 不入账，避免把未知资产记到错误科目。
+- SOL 的扫描游标使用 **slot**（`getSlot` finalized），因为 `getBlock` 只接受 slot；被跳过的 slot 记为
+  `skipped:<slot>` 且不产生事件，游标可正常前进。
+- SOL 的 SPL 转账用 `pre/postTokenBalances` 的余额增量还原 owner 维度（指令里的地址是 token account，不是用户地址）。
+
+### 15.2 配置
+
+```yaml
+custody:
+  role: scanner            # scanner | broadcaster | outbox | api（demo 仅适用于 mock 模式）
+  node:
+    mode: remote
+    timeout-ms: 5000
+    retries: 2
+    btc-balance-source: scantxoutset
+    endpoints:
+      BTC:
+        url: http://127.0.0.1:8332
+        user: ${BTC_RPC_USER}
+        password: ${BTC_RPC_PASSWORD}
+      ETH:
+        url: https://eth-mainnet.example.com/v1/${ETH_API_KEY}
+      SOL:
+        url: https://solana-mainnet.example.com
+        api-key: ${SOL_API_KEY}
+        api-key-header: X-API-KEY
+    tokens:
+      "0xdAC17F958D2ee523a2206206994597C13D831ec7": USDT
+      "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v": USDC
+```
+
+| 配置项 | 说明 |
+| --- | --- |
+| `custody.node.mode` | `mock`（默认）或 `remote`；`remote` 时三条链都必须配 `url`，缺一个启动即失败 |
+| `custody.node.timeout-ms` / `retries` | 连接/读超时与网络级重试次数（指数退避，仅对网络错误与 HTTP 5xx 生效） |
+| `custody.node.btc-balance-source` | `scantxoutset` 不需要 Core 钱包；`listunspent` 需要钱包已导入 watch-only 地址 |
+| `endpoints.<CHAIN>.user/password` | Basic Auth（Bitcoin Core 的 `rpcauth`） |
+| `endpoints.<CHAIN>.api-key` | 托管节点 API Key；`api-key-header: Authorization` 时自动加 `Bearer ` 前缀 |
+| `custody.node.tokens` | 合约 / mint 到资产编码的映射，必须与 `chain_asset` 配置一致 |
+
+### 15.3 启动
+
+```bash
+# 扫描器进程（真实节点）
+mvn -pl custody-app spring-boot:run \
+  -Dspring-boot.run.arguments="--custody.role=scanner --custody.node.mode=remote"
+
+# 广播器 / Outbox 同理，改 --custody.role 即可
+```
+
+### 15.4 失败语义（与 mock 一致）
+
+| 场景 | 节点表现 | 平台行为 |
+| --- | --- | --- |
+| 网络超时 / 连接失败 / HTTP 5xx | 无响应 | 按 `retries` 退避重试；仍失败则抛 `RPC_UNAVAILABLE`，广播器保持 `PENDING`，不判失败 |
+| 节点明确拒绝（手续费过低、余额不足、nonce 冲突） | JSON-RPC `error` | 抛 `JsonRpcException`，**不重试**；广播器记录 `broadcast_attempt` |
+| BTC 未确认 / EVM receipt 未生成 / SOL `processed` | 无区块 | 返回 0 确认（`found=true`），继续轮询 |
+| 节点不认识该交易 | BTC `-5`；SOL `value=[null]` | 返回 `found=false`、确认数 -1，不判失败 |
+| EVM `status=0x0` / SOL `err!=null` | 已上链但执行失败 | `TxStatus.reverted=true`，广播器把 `chain_tx` 置 `FAILED` 并告警 |
+| SOL slot 被跳过 | `getBlock` 返回 `-32007` | 视为空块，游标前进，不产生事件 |
+
+### 15.5 凭证与运维要求
+
+- 节点只持有**只读 + 广播**凭证，平台任何代码都不会向节点写入私钥、助记词或 Core 钱包密钥。
+- Bitcoin Core 需开启 `txindex=1`（`getrawtransaction` 查任意交易）、配置 `rpcauth`，生产建议只读账号 +
+  独立的广播账号，并用防火墙限制来源 IP。
+- EVM 节点需支持 `eth_getLogs` 的区块区间过滤；托管节点若限制区块范围，需把扫描窗口控制在允许区间内。
+- 真实节点模式下不要使用 `demo` 角色（它依赖本地出块），`mine` / `submitDeposit` 会抛 `NODE_NOT_MOCK`。
+
+### 15.6 真实节点连通性验证
+
+```bash
+BTC_RPC_URL=http://127.0.0.1:8332 BTC_RPC_USER=rpcuser BTC_RPC_PASSWORD=rpcpass \
+ETH_RPC_URL=http://127.0.0.1:8545 \
+SOL_RPC_URL=http://127.0.0.1:8899 \
+mvn -pl custody-chains test -Dtest=RemoteNodeIntegrationTest
+```
+
+三个用例只查询链高度，不广播任何交易，可安全指向测试网；未设置对应环境变量时自动跳过。

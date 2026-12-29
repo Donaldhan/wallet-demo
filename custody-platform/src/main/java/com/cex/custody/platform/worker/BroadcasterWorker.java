@@ -4,7 +4,7 @@ import com.cex.custody.core.Chain;
 import com.cex.custody.core.chain.ChainRpc;
 import com.cex.custody.platform.PlatformConfig;
 import com.cex.custody.platform.domain.ChainTx;
-import com.cex.custody.platform.node.ChainNode;
+import com.cex.custody.core.chain.ChainNode;
 import com.cex.custody.platform.repository.ChainTxRepository;
 
 import java.util.Map;
@@ -82,6 +82,13 @@ public final class BroadcasterWorker {
             return 0;
         }
         ChainRpc.TxStatus status = node.status(transaction.txHash());
+        if (status.reverted()) {
+            // 已上链但执行失败：不能当作「未确认」无限轮询，也不能自动重发（可能双花）
+            chainTransactions.save(transaction.withStatus(ChainTx.FAILED, status.confirmations()));
+            log.accept("[broadcaster] " + chain.code() + " 交易上链执行失败(REVERTED) "
+                    + transaction.txHash() + "，需人工对账");
+            return 0;
+        }
         if (!status.found()) {
             long failures = chainTransactions.attempts(transaction.txHash()).stream()
                     .filter(a -> "NOT_FOUND".equals(a.result())).count();

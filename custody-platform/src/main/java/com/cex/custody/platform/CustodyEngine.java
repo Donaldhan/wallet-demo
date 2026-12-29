@@ -5,9 +5,13 @@ import com.cex.custody.chains.ChainRegistry;
 import com.cex.custody.chains.btc.BtcAdapter;
 import com.cex.custody.chains.btc.BtcFeeEstimator;
 import com.cex.custody.chains.evm.EvmAdapter;
+import com.cex.custody.chains.rpc.ChainNodeFactory;
+import com.cex.custody.chains.rpc.NodeConfig;
+import com.cex.custody.chains.rpc.TokenAssets;
 import com.cex.custody.chains.sol.SolAdapter;
 import com.cex.custody.core.Chain;
 import com.cex.custody.core.CustodyException;
+import com.cex.custody.core.chain.ChainNode;
 import com.cex.custody.core.chain.TransferRequest;
 import com.cex.custody.core.chain.UtxoRef;
 import com.cex.custody.platform.domain.ChainResource;
@@ -47,6 +51,7 @@ import java.util.function.Consumer;
  * 托管平台装配体：把仓储、服务、节点、三个后台进程组装成可运行的整机。
  *
  * 默认全部使用内存实现 + 模拟节点，因此不需要任何外部依赖即可跑通全链路；
+ * 传入 NodeConfig 且 mode=remote 时，对应链替换为真实节点实现，业务代码不动；
  * 切换到 MySQL/JDBC 只需替换 repository 实现，其余代码不动。
  */
 public final class CustodyEngine {
@@ -63,7 +68,9 @@ public final class CustodyEngine {
     private final ConsolidationRepository consolidationRepository = new ConsolidationRepository.InMemory();
 
     private final ChainRegistry registry;
-    private final Map<Chain, MockChainNode> nodes = new EnumMap<>(Chain.class);
+    private final Map<Chain, ChainNode> nodes = new EnumMap<>(Chain.class);
+    /** 仅 mock 模式填充；真实节点模式下为空，mine/submitDeposit 不可用 */
+    private final Map<Chain, MockChainNode> mocks = new EnumMap<>(Chain.class);
 
     private final LedgerService ledgerService = new LedgerService(ledgerRepository);
     private final KeyService keyService;
@@ -80,6 +87,15 @@ public final class CustodyEngine {
     private final SecureRandom random = new SecureRandom();
 
     public CustodyEngine(PlatformConfig config, Consumer<String> log) {
+        this(config, Map.of(), Map.of(), log);
+    }
+
+    /**
+     * @param nodeConfigs 各链节点连接参数；缺省或 mode=mock 时使用本地模拟节点
+     * @param tokenAssets 合约地址 / SPL mint 到资产编码的映射（chain_asset 配置）
+     */
+    public CustodyEngine(PlatformConfig config, Map<Chain, NodeConfig> nodeConfigs,
+                         Map<String, String> tokenAssets, Consumer<String> log) {
         this.config = config;
         this.log = log;
         this.keyService = new KeyService(config.mpcThreshold(), config.mpcParticipants(),
@@ -93,8 +109,16 @@ public final class CustodyEngine {
         registry.register(new EvmAdapter(config.evmChainId(), "ETH"));
         registry.register(new SolAdapter());
 
+        TokenAssets assets = new TokenAssets(tokenAssets);
         for (Chain chain : Chain.values()) {
-            nodes.put(chain, new MockChainNode(chain, registry));
+            NodeConfig nodeConfig = nodeConfigs.get(chain);
+            if (nodeConfig != null && nodeConfig.isRemote()) {
+                nodes.put(chain, ChainNodeFactory.remote(chain, nodeConfig, assets));
+            } else {
+                MockChainNode mock = new MockChainNode(chain, registry);
+                nodes.put(chain, mock);
+                mocks.put(chain, mock);
+            }
         }
 
         this.signingService = new SigningService(registry, keyService, policy);
@@ -145,10 +169,10 @@ public final class CustodyEngine {
 
     // ------------------------------------------------------------ 充值
 
-    /** 模拟链上打款，返回交易哈希（下一次出块生效） */
+    /** 模拟链上打款，返回交易哈希（下一次出块生效）；仅 mock 模式可用 */
     public String submitDeposit(Chain chain, String fromAddress, String toAddress, String assetCode,
                                 String contractAddress, BigInteger amount) {
-        return nodes.get(chain).submitDeposit(fromAddress, toAddress, assetCode, contractAddress, amount);
+        return mock(chain).submitDeposit(fromAddress, toAddress, assetCode, contractAddress, amount);
     }
 
     // ------------------------------------------------------------ 提币
@@ -235,9 +259,18 @@ public final class CustodyEngine {
         return outboxWorker.runOnce(50);
     }
 
-    /** 出块：把内存池交易与待打包事件写入新区块 */
+    /** 出块：把内存池交易与待打包事件写入新区块；仅 mock 模式可用 */
     public MockChainNode.Block mine(Chain chain) {
-        return nodes.get(chain).mine();
+        return mock(chain).mine();
+    }
+
+    private MockChainNode mock(Chain chain) {
+        MockChainNode mock = mocks.get(chain);
+        if (mock == null) {
+            throw new CustodyException("NODE_NOT_MOCK",
+                    "链 " + chain.code() + " 已接入真实节点，无法本地出块或注入交易");
+        }
+        return mock;
     }
 
     // ------------------------------------------------------------ 交易构建
@@ -362,7 +395,7 @@ public final class CustodyEngine {
         return wallets;
     }
 
-    public MockChainNode node(Chain chain) {
+    public ChainNode node(Chain chain) {
         return nodes.get(chain);
     }
 

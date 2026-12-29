@@ -8,9 +8,21 @@ import java.math.BigInteger;
  */
 public interface ChainRpc {
 
-    record TxStatus(String txHash, boolean found, int confirmations, String blockHash, long blockHeight) {
+    /**
+     * 交易状态。
+     *
+     * @param reverted 交易已上链但执行失败（EVM status=0x0、Solana err!=null）。
+     *                 与「未找到」「未确认」是三种不同语义，业务层必须区分处理。
+     */
+    record TxStatus(String txHash, boolean found, int confirmations, String blockHash, long blockHeight,
+                    boolean reverted) {
+
+        public TxStatus(String txHash, boolean found, int confirmations, String blockHash, long blockHeight) {
+            this(txHash, found, confirmations, blockHash, blockHeight, false);
+        }
+
         public static TxStatus notFound(String txHash) {
-            return new TxStatus(txHash, false, 0, null, 0);
+            return new TxStatus(txHash, false, 0, null, 0, false);
         }
     }
 

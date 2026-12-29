@@ -2,7 +2,7 @@ package com.cex.custody.platform.worker;
 
 import com.cex.custody.core.Chain;
 import com.cex.custody.core.chain.ChainScanner;
-import com.cex.custody.platform.node.ChainNode;
+import com.cex.custody.core.chain.ChainNode;
 import com.cex.custody.platform.repository.WalletRepository;
 import com.cex.custody.platform.service.DepositService;
 
