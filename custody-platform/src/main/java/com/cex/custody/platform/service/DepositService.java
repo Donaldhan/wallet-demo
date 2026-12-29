@@ -39,6 +39,10 @@ public final class DepositService {
 
     /** @return true 表示本次扫描新增了充值事件 */
     public boolean ingest(ChainScanner.RawChainEvent event) {
+        if (event.utxoSpend()) {
+            // UTXO 消费不是充值：只影响 UTXO 台账，由扫描器单独处理
+            return false;
+        }
         Chain chain = Chain.of(event.chainCode());
         Wallet wallet = wallets.byAddress(chain, event.toAddress()).orElse(null);
         if (wallet == null || !wallet.isDepositAddress()) {
@@ -120,5 +124,17 @@ public final class DepositService {
 
     public List<Deposit.Order> orders() {
         return deposits.allOrders();
+    }
+
+    /**
+     * 重组回滚：先按高度失效订单，再删除可重扫事件。
+     * 顺序不能反：失效判断依赖事件里的 blockHeight。
+     *
+     * @return 受影响的订单数
+     */
+    public int rollback(String chainCode, long fromHeight) {
+        int affected = deposits.markOrphanedAbove(chainCode, fromHeight);
+        deposits.deleteEventsAbove(chainCode, fromHeight);
+        return affected;
     }
 }

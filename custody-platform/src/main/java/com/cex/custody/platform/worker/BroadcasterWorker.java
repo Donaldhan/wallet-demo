@@ -81,7 +81,15 @@ public final class BroadcasterWorker {
         if (node == null) {
             return 0;
         }
-        ChainRpc.TxStatus status = node.status(transaction.txHash());
+        ChainRpc.TxStatus status;
+        try {
+            status = node.status(transaction.txHash());
+        } catch (RuntimeException e) {
+            // 节点暂时不可用 / 缺少 txindex：保持 BROADCAST，不能让单链故障中断整轮
+            chainTransactions.recordAttempt(transaction.txHash(), e.getMessage(), "RPC_ERROR");
+            log.accept("[broadcaster] " + chain.code() + " 查询状态失败（保持待确认）: " + e.getMessage());
+            return 0;
+        }
         if (status.reverted()) {
             // 已上链但执行失败：不能当作「未确认」无限轮询，也不能自动重发（可能双花）
             chainTransactions.save(transaction.withStatus(ChainTx.FAILED, status.confirmations()));

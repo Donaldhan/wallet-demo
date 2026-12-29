@@ -138,7 +138,7 @@ public final class CustodyEngine {
         handlers.put("WITHDRAWAL_COMPLETED", event -> log.accept(
                 "[outbox] 提币完成事件 " + event.aggregateId() + " " + event.payload()));
 
-        this.scannerWorker = new ScannerWorker(nodes, depositService, wallets, log);
+        this.scannerWorker = new ScannerWorker(nodes, depositService, wallets, config, log);
         this.broadcasterWorker = new BroadcasterWorker(nodes, chainTxRepository, config, settlers, log);
         this.outboxWorker = new OutboxPublisherWorker(outboxRepository, handlers, log);
     }
@@ -297,7 +297,8 @@ public final class CustodyEngine {
 
     private List<UtxoRef> lockUtxos(String address, BigInteger amount, BigInteger feeLimit) {
         int required = config.confirmations(Chain.BTC);
-        List<ChainResource.Utxo> available = wallets.utxos(address, "AVAILABLE", required);
+        long chainHeight = nodes.get(Chain.BTC).latestHeight();
+        List<ChainResource.Utxo> available = wallets.utxos(address, "AVAILABLE", required, chainHeight);
         BigInteger target = amount.add(feeLimit);
         BigInteger sum = BigInteger.ZERO;
         List<UtxoRef> selected = new ArrayList<>();

@@ -16,6 +16,7 @@ import java.util.Map;
  * @param mpcParticipants       MPC 参与方 n
  * @param hsmPassphrase         HSM 主密钥口令（演示用，生产应来自密钥管理服务）
  * @param withdrawalSingleMax   单笔提币上限
+ * @param reorgDepth            重组时回退的区块数（只保留最新区块哈希，无法精确定位分叉点）
  */
 public record PlatformConfig(
         long evmChainId,
@@ -25,7 +26,21 @@ public record PlatformConfig(
         int mpcThreshold,
         int mpcParticipants,
         String hsmPassphrase,
-        BigInteger withdrawalSingleMax) {
+        BigInteger withdrawalSingleMax,
+        int reorgDepth) {
+
+    public PlatformConfig {
+        reorgDepth = reorgDepth <= 0 ? 6 : reorgDepth;
+    }
+
+    /** 兼容旧调用：重组回退深度默认 6（与 BTC 入账确认数一致） */
+    public PlatformConfig(long evmChainId, Map<Chain, Integer> requiredConfirmations,
+                          Map<Chain, BigInteger> defaultFeeLimit, int bitcoinFeeRate,
+                          int mpcThreshold, int mpcParticipants, String hsmPassphrase,
+                          BigInteger withdrawalSingleMax) {
+        this(evmChainId, requiredConfirmations, defaultFeeLimit, bitcoinFeeRate, mpcThreshold,
+                mpcParticipants, hsmPassphrase, withdrawalSingleMax, 6);
+    }
 
     public int confirmations(Chain chain) {
         return requiredConfirmations.getOrDefault(chain, 1);
@@ -51,6 +66,7 @@ public record PlatformConfig(
                 2,
                 3,
                 "custody-demo-hsm-passphrase",
-                new BigInteger("100000000000000000000"));
+                new BigInteger("100000000000000000000"),
+                6);
     }
 }
